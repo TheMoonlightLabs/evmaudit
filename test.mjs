@@ -53,6 +53,20 @@ test('Rug-pull Solidity with uncapped mint, tx.origin & blacklist fails as RUG_R
   assert.ok(res.findings.some((f) => f.id === 'SOL-HONEYPOT-BLACKLIST'));
 });
 
+test('Detects DAO spot-balance double-voting vulnerability (SOL-DAO-SPOT-VOTE)', () => {
+  const vulnDao = `
+    pragma solidity ^0.8.20;
+    contract VulnDAO {
+      function vote(uint256 id, bool support) external {
+        uint256 w = token.balanceOf(msg.sender);
+      }
+    }
+  `;
+  const res = analyzeSolidity(vulnDao);
+  assert.ok(res.findings.some((f) => f.id === 'SOL-DAO-SPOT-VOTE'));
+  assert.equal(res.verdict, 'WARN');
+});
+
 test('Worker endpoints fail closed (400) on invalid input and return 200 with report_hash on valid audit', async () => {
   const badRes = await worker.fetch(new Request('http://localhost/api/audit/solidity', {
     method: 'POST',
