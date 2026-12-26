@@ -176,6 +176,14 @@ function analyzeSolidity(sourceText) {
       title: 'External ETH .call{value:} without ReentrancyGuard',
       detail: 'Low-level ETH transfer without nonReentrant modifier — verify checks-effects-interactions.',
     },
+    {
+      id: 'SOL-DAO-SPOT-VOTE',
+      severity: 'CRITICAL',
+      points: 40,
+      test: () => /\bfunction\s+vote\s*\(/.test(stripped) && /\.balanceOf\s*\(\s*msg\.sender\s*\)/.test(stripped) && !/\b(getPastVotes|balanceOfAt|snapshot|transferFrom)\b/.test(stripped),
+      title: 'Spot balanceOf() voting without snapshot or token lockup',
+      detail: 'DAO vote() reads live spot balanceOf(msg.sender) — vulnerable to Sybil transfer-and-revote & flash-loan treasury drain.',
+    },
   ];
 
   for (const r of rules) {
@@ -294,7 +302,7 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname === '/health') {
-      return json({ status: 'ok', service: 'evmaudit', version: '0.1.0', chains: Object.keys(CHAINS) });
+      return json({ status: 'ok', service: 'evmaudit', version: '0.2.0', chains: Object.keys(CHAINS) });
     }
 
     if (request.method === 'POST' && url.pathname === '/api/audit/solidity') {
