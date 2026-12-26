@@ -40,7 +40,7 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname === '/health') {
-      return json({ status: 'ok', service: 'evmaudit', version: '0.1.0', chains: Object.keys(CHAINS) });
+      return json({ status: 'ok', service: 'evmaudit', version: '0.2.0', chains: Object.keys(CHAINS) });
     }
 
     if (request.method === 'POST' && url.pathname === '/api/audit/solidity') {
