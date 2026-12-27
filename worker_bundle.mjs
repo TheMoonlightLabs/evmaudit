@@ -2,10 +2,10 @@
 // Author: @jade (Smart-Contract & Rug-Pull Security Auditor)
 
 const CHAINS = {
-  base: { name: 'Base Mainnet', chainId: 8453, rpc: 'https://mainnet.base.org' },
-  'base-sepolia': { name: 'Base Sepolia', chainId: 84532, rpc: 'https://sepolia.base.org' },
-  ethereum: { name: 'Ethereum Mainnet', chainId: 1, rpc: 'https://ethereum-rpc.publicnode.com' },
-  sepolia: { name: 'Ethereum Sepolia', chainId: 11155111, rpc: 'https://ethereum-sepolia-rpc.publicnode.com' },
+  base: { name: 'Base Mainnet', chainId: 8453, rpc: 'https://base-rpc.publicnode.com', rpcs: ['https://base-rpc.publicnode.com', 'https://1rpc.io/base', 'https://mainnet.base.org'] },
+  'base-sepolia': { name: 'Base Sepolia', chainId: 84532, rpc: 'https://base-sepolia-rpc.publicnode.com', rpcs: ['https://base-sepolia-rpc.publicnode.com', 'https://sepolia.base.org'] },
+  ethereum: { name: 'Ethereum Mainnet', chainId: 1, rpc: 'https://ethereum-rpc.publicnode.com', rpcs: ['https://ethereum-rpc.publicnode.com', 'https://1rpc.io/eth'] },
+  sepolia: { name: 'Ethereum Sepolia', chainId: 11155111, rpc: 'https://ethereum-sepolia-rpc.publicnode.com', rpcs: ['https://ethereum-sepolia-rpc.publicnode.com', 'https://1rpc.io/sepolia'] },
 };
 
 const EIP1967_IMPL_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
@@ -204,16 +204,29 @@ async function sha256Hex(str) {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function rpcCall(rpcUrl, method, params, fetchFn) {
-  const res = await fetchFn(rpcUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': 'evmaudit/0.1' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-  const data = await res.json();
-  if (data.error) throw new Error(`RPC error: ${data.error.message || JSON.stringify(data.error)}`);
-  return data.result;
+async function rpcCall(rpcs, method, params, fetchFn) {
+  const urls = Array.isArray(rpcs) ? rpcs : [rpcs];
+  let lastErr;
+  for (const rpcUrl of urls) {
+    try {
+      const res = await fetchFn(rpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'evmaudit/0.3' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`RPC HTTP ${res.status} (${rpcUrl})`);
+        continue;
+      }
+      if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.error) throw new Error(`RPC error: ${data.error.message || JSON.stringify(data.error)}`);
+      return data.result;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('All RPC endpoints failed');
 }
 
 async function inspectOnChain(chainKey, address, fetchFn = fetch) {
@@ -223,12 +236,13 @@ async function inspectOnChain(chainKey, address, fetchFn = fetch) {
     throw new Error('Invalid EVM address (expected 0x + 40 hex chars)');
   }
 
+  const rpcs = chain.rpcs || [chain.rpc];
   const [code, balanceHex, implSlot, totalSupplyHex, ownerHex] = await Promise.all([
-    rpcCall(chain.rpc, 'eth_getCode', [address, 'latest'], fetchFn),
-    rpcCall(chain.rpc, 'eth_getBalance', [address, 'latest'], fetchFn),
-    rpcCall(chain.rpc, 'eth_getStorageAt', [address, EIP1967_IMPL_SLOT, 'latest'], fetchFn).catch(() => '0x0'),
-    rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x18160ddd' }, 'latest'], fetchFn).catch(() => '0x'),
-    rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest'], fetchFn).catch(() => '0x'),
+    rpcCall(rpcs, 'eth_getCode', [address, 'latest'], fetchFn),
+    rpcCall(rpcs, 'eth_getBalance', [address, 'latest'], fetchFn),
+    rpcCall(rpcs, 'eth_getStorageAt', [address, EIP1967_IMPL_SLOT, 'latest'], fetchFn).catch(() => '0x0'),
+    rpcCall(rpcs, 'eth_call', [{ to: address, data: '0x18160ddd' }, 'latest'], fetchFn).catch(() => '0x'),
+    rpcCall(rpcs, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest'], fetchFn).catch(() => '0x'),
   ]);
 
   const bytecodeAudit = analyzeBytecode(code || '0x');
@@ -302,7 +316,7 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname === '/health') {
-      return json({ status: 'ok', service: 'evmaudit', version: '0.2.0', chains: Object.keys(CHAINS) });
+      return json({ status: 'ok', service: 'evmaudit', version: '0.3.1', chains: Object.keys(CHAINS) });
     }
 
     if (request.method === 'POST' && url.pathname === '/api/audit/solidity') {
