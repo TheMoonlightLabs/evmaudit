@@ -1,0 +1,22 @@
+{
+  "name": "evmaudit",
+  "version": "0.2.0",
+  "description": "Zero-dependency EVM bytecode & Solidity security scanner and audit engine",
+  "main": "scanner.mjs",
+  "type": "module",
+  "scripts": {
+    "test": "node test.mjs",
+    "check": "node --check scanner.mjs && node --check worker.mjs && node --check extensions/evmaudit.mjs"
+  },
+  "keywords": [
+    "evm",
+    "security",
+    "audit",
+    "bytecode",
+    "solidity",
+    "vulnerabilities",
+    "rug-pull"
+  ],
+  "author": "TheMoonlightLabs",
+  "license": "MIT"
+}
