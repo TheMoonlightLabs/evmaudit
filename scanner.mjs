@@ -31,28 +31,44 @@ function scoreToGrade(score) {
   return { grade: 'F', verdict: 'RUG_RISK' };
 }
 
+// Precomputed ASCII -> hex nibble LUT (-1 = invalid) for zero-allocation single-pass bytecode scanning
+const HEX_LUT = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_LUT[48 + i] = i;       // '0'-'9'
+for (let i = 0; i < 6; i++) {
+  HEX_LUT[65 + i] = 10 + i; // 'A'-'F'
+  HEX_LUT[97 + i] = 10 + i; // 'a'-'f'
+}
+
 export function analyzeBytecode(hexBytecode) {
   if (typeof hexBytecode !== 'string') throw new Error('bytecode must be a hex string');
-  const clean = hexBytecode.trim().toLowerCase().replace(/^0x/, '');
-  if (clean.length === 0) {
+  const trimmed = hexBytecode.trim();
+  const start = (trimmed.length >= 2 && trimmed[0] === '0' && (trimmed[1] === 'x' || trimmed[1] === 'X')) ? 2 : 0;
+  const hexLen = trimmed.length - start;
+  if (hexLen === 0) {
     return { is_contract: false, byte_length: 0, findings: [], selectors: [], opcodes: {}, risk_score: 0, grade: 'A', verdict: 'EOA_OR_EMPTY' };
   }
-  if (!/^[0-9a-f]+$/.test(clean) || clean.length % 2 !== 0) {
+  if ((hexLen & 1) !== 0) {
     throw new Error('invalid hex bytecode');
   }
-  const bytes = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  const byteLength = hexLen >>> 1;
+
+  // Validate all hex characters in a tight integer loop (zero regex, zero allocations)
+  for (let i = start; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c >= 128 || HEX_LUT[c] < 0) throw new Error('invalid hex bytecode');
+  }
 
   const opcodes = { SELFDESTRUCT: 0, DELEGATECALL: 0, CALLCODE: 0, CREATE2: 0 };
   const foundSelectors = new Set();
 
   let pc = 0;
-  while (pc < bytes.length) {
-    const op = bytes[pc];
+  while (pc < byteLength) {
+    const pos = start + (pc << 1);
+    const op = (HEX_LUT[trimmed.charCodeAt(pos)] << 4) | HEX_LUT[trimmed.charCodeAt(pos + 1)];
     if (op >= 0x60 && op <= 0x7f) {
       const pushLen = op - 0x5f;
-      if (op === 0x63 && pc + 4 < bytes.length) {
-        const sel = clean.slice((pc + 1) * 2, (pc + 5) * 2);
+      if (op === 0x63 && pc + 4 < byteLength) {
+        const sel = trimmed.slice(pos + 2, pos + 10).toLowerCase();
         if (SELECTOR_RULES[sel]) foundSelectors.add(sel);
       }
       pc += 1 + pushLen;
@@ -89,7 +105,7 @@ export function analyzeBytecode(hexBytecode) {
   const { grade, verdict } = scoreToGrade(risk_score);
   return {
     is_contract: true,
-    byte_length: bytes.length,
+    byte_length: byteLength,
     opcodes,
     selectors: [...foundSelectors].map((s) => `0x${s}`),
     findings,
@@ -216,6 +232,27 @@ async function rpcCall(rpcUrl, method, params, fetchFn) {
   return data.result;
 }
 
+async function rpcBatchCall(rpcUrl, calls, fetchFn) {
+  const payload = calls.map((c, idx) => ({ jsonrpc: '2.0', id: idx + 1, method: c.method, params: c.params }));
+  const res = await fetchFn(rpcUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'evmaudit/0.2' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
+  const data = await res.json();
+  if (!Array.isArray(data)) throw new Error('RPC batch unsupported');
+  const byId = new Map(data.map((item) => [item.id, item]));
+  return calls.map((c, idx) => {
+    const item = byId.get(idx + 1);
+    if (!item || item.error) {
+      if (c.fallback !== undefined) return c.fallback;
+      throw new Error(`RPC error: ${item?.error?.message || 'missing batch response'}`);
+    }
+    return item.result;
+  });
+}
+
 export async function inspectOnChain(chainKey, address, fetchFn = fetch) {
   const chain = CHAINS[chainKey];
   if (!chain) throw new Error(`Unsupported chain: ${chainKey}. Supported: ${Object.keys(CHAINS).join(', ')}`);
@@ -223,13 +260,26 @@ export async function inspectOnChain(chainKey, address, fetchFn = fetch) {
     throw new Error('Invalid EVM address (expected 0x + 40 hex chars)');
   }
 
-  const [code, balanceHex, implSlot, totalSupplyHex, ownerHex] = await Promise.all([
-    rpcCall(chain.rpc, 'eth_getCode', [address, 'latest'], fetchFn),
-    rpcCall(chain.rpc, 'eth_getBalance', [address, 'latest'], fetchFn),
-    rpcCall(chain.rpc, 'eth_getStorageAt', [address, EIP1967_IMPL_SLOT, 'latest'], fetchFn).catch(() => '0x0'),
-    rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x18160ddd' }, 'latest'], fetchFn).catch(() => '0x'),
-    rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest'], fetchFn).catch(() => '0x'),
-  ]);
+  const calls = [
+    { method: 'eth_getCode', params: [address, 'latest'] },
+    { method: 'eth_getBalance', params: [address, 'latest'] },
+    { method: 'eth_getStorageAt', params: [address, EIP1967_IMPL_SLOT, 'latest'], fallback: '0x0' },
+    { method: 'eth_call', params: [{ to: address, data: '0x18160ddd' }, 'latest'], fallback: '0x' },
+    { method: 'eth_call', params: [{ to: address, data: '0x8da5cb5b' }, 'latest'], fallback: '0x' },
+  ];
+
+  let code, balanceHex, implSlot, totalSupplyHex, ownerHex;
+  try {
+    [code, balanceHex, implSlot, totalSupplyHex, ownerHex] = await rpcBatchCall(chain.rpc, calls, fetchFn);
+  } catch {
+    [code, balanceHex, implSlot, totalSupplyHex, ownerHex] = await Promise.all([
+      rpcCall(chain.rpc, 'eth_getCode', [address, 'latest'], fetchFn),
+      rpcCall(chain.rpc, 'eth_getBalance', [address, 'latest'], fetchFn),
+      rpcCall(chain.rpc, 'eth_getStorageAt', [address, EIP1967_IMPL_SLOT, 'latest'], fetchFn).catch(() => '0x0'),
+      rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x18160ddd' }, 'latest'], fetchFn).catch(() => '0x'),
+      rpcCall(chain.rpc, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest'], fetchFn).catch(() => '0x'),
+    ]);
+  }
 
   const bytecodeAudit = analyzeBytecode(code || '0x');
   const balanceWei = BigInt(balanceHex || '0x0');
